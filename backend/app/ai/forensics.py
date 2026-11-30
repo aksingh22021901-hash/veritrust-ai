@@ -87,21 +87,23 @@ def compute_fft_anomaly_score(gray: np.ndarray) -> float:
     y_idx, x_idx = np.ogrid[:256, :256]
     radius = np.sqrt((y_idx - cy) ** 2 + (x_idx - cx) ** 2)
 
-    mid_band = magnitude[(radius >= 25) & (radius < 70)]
-    high_band = magnitude[(radius >= 70) & (radius <= 120)]
+    mid_band = magnitude[(radius >= 24) & (radius < 68)]
+    high_band = magnitude[(radius >= 68) & (radius <= 122)]
     if high_band.size == 0 or mid_band.size == 0:
         return 0.0
 
-    # Check high-frequency peakiness (grid artifacts) and abnormal mid-to-high energy drop
-    high_max = float(np.max(high_band))
+    # High-frequency localized grid spikes (p99.5 vs median) and mid-to-high energy rolloff
+    high_p99 = float(np.percentile(high_band, 99.5))
     high_med = float(np.median(high_band)) + 1e-5
-    peak_ratio = (high_max - high_med) / high_med
+    peak_ratio = (high_p99 - high_med) / high_med
 
-    drop_ratio = float(np.mean(mid_band) - np.mean(high_band)) / max(float(np.mean(mid_band)), 1e-5)
+    mid_mean = float(np.mean(mid_band)) + 1e-5
+    high_mean = float(np.mean(high_band))
+    drop_ratio = (mid_mean - high_mean) / mid_mean
 
-    peak_anomaly = max(0.0, min(1.0, (peak_ratio - 0.55) / 1.1))
-    smooth_anomaly = max(0.0, min(1.0, (drop_ratio - 0.30) / 0.45))
-    return round(float(0.55 * peak_anomaly + 0.45 * smooth_anomaly), 4)
+    peak_anomaly = max(0.0, min(1.0, (peak_ratio - 0.16) / 0.35))
+    smooth_anomaly = max(0.0, min(1.0, (drop_ratio - 0.12) / 0.28))
+    return round(float(0.5 * peak_anomaly + 0.5 * smooth_anomaly), 4)
 
 
 def detect_face_background_mismatch(bgr: np.ndarray, noise_map: np.ndarray) -> Tuple[int, float]:

@@ -217,16 +217,19 @@ def analyze_video(
     frame_timestamps: List[float] = []
 
     prev_face_box: Optional[Tuple[int, int, int, int]] = None
+    prev_face_ts: Optional[float] = None
     prev_face_hist: Optional[np.ndarray] = None
     prev_lap_var: Optional[float] = None
 
     df_probs: List[float] = []
     temporal_spikes: List[float] = []
 
+    img_h, img_w = 0, 0
     for idx, (ts, fpath) in enumerate(frames):
         bgr = cv2.imread(str(fpath))
         if bgr is None:
             continue
+        img_h, img_w = bgr.shape[:2]
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         frame_timestamps.append(ts)
 
@@ -242,24 +245,41 @@ def analyze_video(
         if face_detected:
             fx, fy, fw, fh = sorted(faces, key=lambda b: b[2] * b[3], reverse=True)[0]
             face_bgr = bgr[fy : fy + fh, fx : fx + fw]
-            face_crop_pil = Image.fromarray(cv2.cvtColor(face_bgr, cv2.COLOR_BGR2RGB))
+            # Pad crop by +45% so head/hair/neck context matches deepfake portrait classifiers
+            pad_w, pad_h = int(fw * 0.45), int(fh * 0.45)
+            px0, py0 = max(0, fx - pad_w), max(0, fy - pad_h)
+            px1, py1 = min(img_w, fx + fw + pad_w), min(img_h, fy + fh + pad_h)
+            padded_face_bgr = bgr[py0:py1, px0:px1]
+            face_crop_pil = Image.fromarray(cv2.cvtColor(padded_face_bgr, cv2.COLOR_BGR2RGB))
             lip_apertures.append(_estimate_mouth_open_proxy(face_bgr))
 
-            # Face sharpness & histogram stability across frames
+            # Face sharpness & histogram stability across closely-spaced frames
             face_gray = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2GRAY)
             lap_var = float(cv2.Laplacian(face_gray, cv2.CV_64F).var())
             hsv_face = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2HSV)
             hist = cv2.calcHist([hsv_face], [0, 1], None, [16, 16], [0, 180, 0, 256])
             cv2.normalize(hist, hist)
 
-            if prev_face_box is not None and prev_face_hist is not None and prev_lap_var is not None:
+            if (
+                prev_face_box is not None
+                and prev_face_ts is not None
+                and prev_face_hist is not None
+                and prev_lap_var is not None
+                and (ts - prev_face_ts) <= 2.2
+            ):
                 px, py, pw, ph = prev_face_box
                 center_shift = np.hypot((fx + fw / 2) - (px + pw / 2), (fy + fh / 2) - (py + ph / 2)) / max(fw, 1)
-                hist_diff = float(cv2.compareHist(prev_face_hist, hist, cv2.HISTCMP_BHATTACHARYYA))
-                sharp_jump = abs(lap_var - prev_lap_var) / max(prev_lap_var, 20.0)
-                temporal_anomaly = min(1.0, 0.45 * hist_diff + 0.35 * min(1.0, sharp_jump) + 0.20 * min(1.0, center_shift))
+                # Ignore abrupt scene cuts where face moved across >60% of frame width
+                if center_shift < 1.2:
+                    hist_diff = float(cv2.compareHist(prev_face_hist, hist, cv2.HISTCMP_BHATTACHARYYA))
+                    sharp_jump = abs(lap_var - prev_lap_var) / max(prev_lap_var, 25.0)
+                    temporal_anomaly = min(
+                        1.0,
+                        0.45 * hist_diff + 0.35 * min(1.0, sharp_jump) + 0.20 * min(1.0, center_shift),
+                    )
 
             prev_face_box = (int(fx), int(fy), int(fw), int(fh))
+            prev_face_ts = ts
             prev_face_hist = hist
             prev_lap_var = lap_var
         else:
@@ -267,21 +287,19 @@ def analyze_video(
 
         temporal_spikes.append(temporal_anomaly)
 
-        # Frame-level deepfake inference
+        # Frame-level deepfake inference (blend padded head crop + full frame to prevent tight-crop false positives)
         df_prob: Optional[float] = None
         if clf is not None:
-            target_img = face_crop_pil if face_crop_pil is not None else Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            full_img = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
             try:
-                preds = clf(target_img)
-                p_fake = 0.0
-                for item in preds:
-                    lbl = str(item.get("label", "")).lower()
-                    sc = float(item.get("score", 0.0))
-                    if any(k in lbl for k in ("fake", "deepfake", "artificial", "ai")):
-                        p_fake = max(p_fake, sc)
-                    elif any(k in lbl for k in ("real", "human")) and p_fake == 0.0:
-                        p_fake = max(0.0, 1.0 - sc)
-                df_prob = round(p_fake, 4)
+                from app.ai.image_detector import _parse_ai_probability
+
+                full_prob, _ = _parse_ai_probability(clf(full_img))
+                if face_crop_pil is not None:
+                    crop_prob, _ = _parse_ai_probability(clf(face_crop_pil))
+                    df_prob = round(0.55 * crop_prob + 0.45 * full_prob, 4)
+                else:
+                    df_prob = round(full_prob, 4)
                 df_probs.append(df_prob)
             except Exception:
                 df_prob = None

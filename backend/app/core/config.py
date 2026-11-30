@@ -28,7 +28,9 @@ class Settings(BaseSettings):
 
     # Hugging Face PyTorch Models
     ENABLE_HF_MODELS: bool = True
-    HF_IMAGE_DETECTOR_MODEL: str = "umm-maybe/AI-image-detector"
+    HF_IMAGE_DETECTOR_MODEL: str = "Ateeqq/ai-vs-human-image-detector"
+    HF_IMAGE_SECONDARY_MODEL: str = "Organika/sdxl-detector"
+    HF_IMAGE_LEGACY_MODEL: str = "umm-maybe/AI-image-detector"
     HF_DEEPFAKE_FACE_MODEL: str = "dima806/deepfake_vs_real_image_detection"
     HF_HOME: str = "./.hf_cache"
 

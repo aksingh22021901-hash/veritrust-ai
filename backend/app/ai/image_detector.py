@@ -1,11 +1,12 @@
-"""Image verification pipeline combining Metadata/C2PA, Hugging Face ViT model, and Visual Forensics."""
+"""Image verification pipeline combining Metadata/C2PA, Multi-Model HF Ensemble, and Visual Forensics."""
 
 import io
 import os
+import re
 import threading
 import time
 from datetime import datetime, timezone
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 from PIL import Image
 
 from app.ai.forensics import generate_forensic_heatmap
@@ -20,93 +21,175 @@ from app.schemas.verification import (
 )
 
 _MODEL_LOCK = threading.Lock()
-_IMAGE_PIPELINE = None
-_MODEL_LOAD_ERROR: Optional[str] = None
-_MODEL_ATTEMPTED = False
+_LOADED_PIPELINES: Dict[str, object] = {}
+_MODEL_ERRORS: Dict[str, str] = {}
+_INIT_DONE = False
+
+AI_LABEL_TOKENS = {"ai", "artificial", "fake", "deepfake", "generated", "synthetic", "sdxl"}
+REAL_LABEL_TOKENS = {"hum", "human", "real", "realism", "authentic"}
 
 
-def get_image_classifier():
-    """Lazily load the Hugging Face PyTorch image AI-detector pipeline."""
-    global _IMAGE_PIPELINE, _MODEL_LOAD_ERROR, _MODEL_ATTEMPTED
+def _parse_ai_probability(outputs: List[dict]) -> Tuple[float, str]:
+    """Safely extract AI probability from Hugging Face classification outputs using token matching."""
+    top_label = str(outputs[0].get("label", "unknown")) if outputs else "unknown"
+    ai_score: Optional[float] = None
+    real_score: Optional[float] = None
+
+    for item in outputs:
+        raw_lbl = str(item.get("label", "")).lower()
+        tokens = set(re.findall(r"[a-z]+", raw_lbl))
+        score = float(item.get("score", 0.0))
+
+        if tokens & AI_LABEL_TOKENS:
+            ai_score = score if ai_score is None else max(ai_score, score)
+        elif tokens & REAL_LABEL_TOKENS:
+            real_score = score if real_score is None else max(real_score, score)
+
+    if ai_score is not None:
+        return round(ai_score, 4), top_label
+    if real_score is not None:
+        return round(max(0.0, 1.0 - real_score), 4), top_label
+    return 0.5, top_label
+
+
+def get_image_classifiers() -> Tuple[List[Tuple[str, float, object]], List[str]]:
+    """
+    Lazily load the multi-model Hugging Face image detector ensemble.
+    Returns list of (model_id, weight, pipeline_fn) plus any load error messages.
+    """
+    global _INIT_DONE
     settings = get_settings()
-
     if not settings.ENABLE_HF_MODELS:
-        return None, "Hugging Face model inference disabled via ENABLE_HF_MODELS=false."
+        return [], ["Hugging Face model inference disabled via ENABLE_HF_MODELS=false."]
+
+    specs = [
+        (settings.HF_IMAGE_DETECTOR_MODEL, 0.55),
+        (settings.HF_IMAGE_SECONDARY_MODEL, 0.30),
+        (settings.HF_IMAGE_LEGACY_MODEL, 0.15),
+    ]
+    # Deduplicate while preserving order
+    unique_specs: List[Tuple[str, float]] = []
+    seen = set()
+    for mid, w in specs:
+        if mid and mid not in seen:
+            seen.add(mid)
+            unique_specs.append((mid, w))
 
     with _MODEL_LOCK:
-        if _IMAGE_PIPELINE is not None:
-            return _IMAGE_PIPELINE, None
-        if _MODEL_ATTEMPTED and _MODEL_LOAD_ERROR:
-            return None, _MODEL_LOAD_ERROR
-
-        _MODEL_ATTEMPTED = True
-        try:
+        if not _INIT_DONE:
             os.environ.setdefault("HF_HOME", settings.HF_HOME)
-            from transformers import pipeline  # type: ignore
+            try:
+                from transformers import pipeline  # type: ignore
 
-            _IMAGE_PIPELINE = pipeline(
-                "image-classification",
-                model=settings.HF_IMAGE_DETECTOR_MODEL,
-                device=-1,  # CPU-safe by default; uses PyTorch
-            )
-            return _IMAGE_PIPELINE, None
-        except Exception as exc:
-            _MODEL_LOAD_ERROR = f"Model '{settings.HF_IMAGE_DETECTOR_MODEL}' unavailable: {exc}"
-            return None, _MODEL_LOAD_ERROR
+                for mid, _ in unique_specs:
+                    try:
+                        _LOADED_PIPELINES[mid] = pipeline(
+                            "image-classification",
+                            model=mid,
+                            device=-1,
+                        )
+                    except Exception as exc:
+                        _MODEL_ERRORS[mid] = str(exc)
+            except Exception as exc:
+                for mid, _ in unique_specs:
+                    _MODEL_ERRORS[mid] = f"Transformers/PyTorch unavailable: {exc}"
+            _INIT_DONE = True
+
+    active = [
+        (mid, w, _LOADED_PIPELINES[mid])
+        for mid, w in unique_specs
+        if mid in _LOADED_PIPELINES
+    ]
+    errors = [f"{mid}: {err}" for mid, err in _MODEL_ERRORS.items()]
+    return active, errors
 
 
-def run_hf_image_inference(raw_bytes: bytes) -> ModelPredictionDetail:
-    """Run pretrained ViT model and extract calibrated AI-generated probability."""
+def run_hf_image_inference(raw_bytes: bytes) -> Tuple[ModelPredictionDetail, Dict[str, float]]:
+    """Run multi-model ViT/SigLIP/Swin ensemble and return calibrated AI probability + per-model scores."""
     settings = get_settings()
-    clf, err = get_image_classifier()
-    if clf is None:
-        return ModelPredictionDetail(
-            model_id=settings.HF_IMAGE_DETECTOR_MODEL,
-            available=False,
-            mode="inconclusive_unavailable",
-            raw_label=None,
-            ai_probability=None,
-            note=err or "AI detection model could not be loaded.",
+    active_models, load_errors = get_image_classifiers()
+    if not active_models:
+        return (
+            ModelPredictionDetail(
+                model_id=settings.HF_IMAGE_DETECTOR_MODEL,
+                available=False,
+                mode="inconclusive_unavailable",
+                raw_label=None,
+                ai_probability=None,
+                note="; ".join(load_errors) or "AI detection models could not be loaded.",
+            ),
+            {},
         )
 
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
             rgb = img.convert("RGB")
-            outputs = clf(rgb)
 
-        ai_prob = 0.0
-        top_label = outputs[0]["label"] if outputs else "unknown"
-        for item in outputs:
-            lbl = str(item.get("label", "")).lower()
-            score = float(item.get("score", 0.0))
-            if any(k in lbl for k in ("artificial", "ai", "fake", "generated", "synthetic")):
-                ai_prob = max(ai_prob, score)
-            elif any(k in lbl for k in ("human", "real", "authentic")):
-                # If only real score is checked, complement gives AI probability
-                if ai_prob == 0.0:
-                    ai_prob = max(0.0, 1.0 - score)
+            per_model_probs: Dict[str, float] = {}
+            per_model_labels: Dict[str, str] = {}
+            weighted_sum = 0.0
+            total_weight = 0.0
 
-        return ModelPredictionDetail(
-            model_id=settings.HF_IMAGE_DETECTOR_MODEL,
-            available=True,
-            mode="huggingface_vit",
-            raw_label=top_label,
-            ai_probability=round(ai_prob, 4),
-            note="Pretrained Vision Transformer (ViT) AI-vs-Human classification executed successfully.",
+            for mid, weight, clf in active_models:
+                try:
+                    outputs = clf(rgb)  # type: ignore[operator]
+                    prob, top_lbl = _parse_ai_probability(outputs)
+                    per_model_probs[mid] = prob
+                    per_model_labels[mid] = top_lbl
+                    weighted_sum += prob * weight
+                    total_weight += weight
+                except Exception as exc:
+                    load_errors.append(f"{mid} inference failed: {exc}")
+
+        if total_weight <= 0.0:
+            return (
+                ModelPredictionDetail(
+                    model_id=settings.HF_IMAGE_DETECTOR_MODEL,
+                    available=False,
+                    mode="inconclusive_unavailable",
+                    raw_label=None,
+                    ai_probability=None,
+                    note="; ".join(load_errors) or "All models failed during inference.",
+                ),
+                {},
+            )
+
+        ensemble_prob = round(weighted_sum / total_weight, 4)
+        primary_id = active_models[0][0]
+        top_lbl = per_model_labels.get(primary_id, "artificial" if ensemble_prob >= 0.5 else "human")
+
+        breakdown = " | ".join(
+            f"{mid.split('/')[-1]}: {p*100:.1f}% AI ({per_model_labels.get(mid, '?')})"
+            for mid, p in per_model_probs.items()
+        )
+        return (
+            ModelPredictionDetail(
+                model_id=f"Ensemble({', '.join(m.split('/')[-1] for m in per_model_probs)})",
+                available=True,
+                mode="huggingface_vit",
+                raw_label=top_lbl,
+                ai_probability=ensemble_prob,
+                note=f"Multi-model breakdown -> {breakdown}",
+            ),
+            per_model_probs,
         )
     except Exception as exc:
-        return ModelPredictionDetail(
-            model_id=settings.HF_IMAGE_DETECTOR_MODEL,
-            available=False,
-            mode="inconclusive_unavailable",
-            raw_label=None,
-            ai_probability=None,
-            note=f"Model inference failed: {exc}",
+        return (
+            ModelPredictionDetail(
+                model_id=settings.HF_IMAGE_DETECTOR_MODEL,
+                available=False,
+                mode="inconclusive_unavailable",
+                raw_label=None,
+                ai_probability=None,
+                note=f"Model inference failed: {exc}",
+            ),
+            {},
         )
 
 
 def _calibrate_verdict(
     ai_prob: Optional[float],
+    per_model_probs: Dict[str, float],
     model_available: bool,
     ela_score: float,
     noise_score: float,
@@ -119,78 +202,103 @@ def _calibrate_verdict(
     editing_software: Optional[str],
 ) -> Tuple[ImageVerdict, float, str]:
     """
-    Combine evidence safely:
+    Combine multi-model ensemble scores, forensic residuals, and provenance safely:
     - Never classify as Likely Authentic purely because no manipulation was found.
-    - Return Inconclusive if model is unavailable (unless explicit AI metadata signature exists) or signals conflict.
+    - Require positive neural real-capture alignment (and low tampering residuals) for Likely Authentic.
+    - Return Inconclusive if models are offline or strongly disagree in borderline zones.
     """
-    manipulation_signal = 0.45 * ela_score + 0.35 * noise_score + 0.20 * face_mismatch
+    manipulation_signal = 0.50 * ela_score + 0.30 * noise_score + 0.20 * face_mismatch
+    settings = get_settings()
+    primary_prob = per_model_probs.get(settings.HF_IMAGE_DETECTOR_MODEL, ai_prob)
+    secondary_prob = per_model_probs.get(settings.HF_IMAGE_SECONDARY_MODEL)
 
     # 1. Explicit AI generator metadata found
     if ai_signature:
-        conf = max(84.0, (ai_prob or 0.75) * 100.0)
+        conf = max(86.0, (ai_prob or 0.80) * 100.0)
         return (
             "Potentially AI Generated",
-            round(min(97.0, conf), 1),
+            round(min(97.5, conf), 1),
             f"Metadata contains an explicit AI generator signature ({ai_signature}), strongly indicating synthetic origin.",
         )
 
-    # 2. Model unavailable -> must NOT invent a result
+    # 2. Models unavailable -> must NOT invent a result
     if not model_available or ai_prob is None:
-        if manipulation_signal >= 0.58 and editing_software:
+        if manipulation_signal >= 0.55 and editing_software:
             return (
                 "Potentially Manipulated",
                 round(min(78.0, 50.0 + manipulation_signal * 35.0), 1),
-                f"AI ViT classifier is currently offline, but forensic residuals (ELA={ela_score:.2f}, noise={noise_score:.2f}) and editing trace ({editing_software}) indicate potential manipulation.",
+                f"Neural AI classifiers are unavailable, but forensic residuals (ELA={ela_score:.2f}, noise={noise_score:.2f}) and editing trace ({editing_software}) indicate potential manipulation.",
             )
         return (
             "Inconclusive",
-            round(max(20.0, min(48.0, 35.0 + manipulation_signal * 15.0)), 1),
-            "Primary neural AI-detection model is unavailable or could not be loaded; visual artifacts alone cannot verify authenticity.",
+            round(max(20.0, min(48.0, 32.0 + manipulation_signal * 15.0)), 1),
+            "Primary neural AI-detection models are unavailable or could not be loaded; visual artifacts alone cannot verify authenticity.",
         )
 
-    # 3. Strong AI-generated prediction
-    if ai_prob >= 0.72 or (ai_prob >= 0.58 and fft_score >= 0.45):
-        conf = min(96.5, max(64.0, ai_prob * 100.0 + fft_score * 8.0))
+    # 3. Strong AI-generated prediction (ensemble >= 0.58 OR modern SigLIP >= 0.72 corroborated)
+    modern_high = primary_prob is not None and primary_prob >= 0.72 and ai_prob >= 0.48
+    if ai_prob >= 0.58 or modern_high:
+        effective = max(ai_prob, (primary_prob or ai_prob) * 0.92)
+        conf = min(97.0, max(66.0, effective * 100.0 + fft_score * 5.0))
         return (
             "Potentially AI Generated",
             round(conf, 1),
-            f"Vision Transformer model assigned {ai_prob*100:.1f}% AI-generation likelihood, corroborated by spectral/texture patterns.",
+            f"Neural AI detector ensemble scored {ai_prob*100:.1f}% AI-generation likelihood "
+            f"(primary modern detector: {(primary_prob or ai_prob)*100:.1f}%), indicating likely synthetic generation.",
         )
 
     # 4. Localized manipulation / splicing indicators
-    if (manipulation_signal >= 0.48 and ela_score >= 0.42) or (editing_software and manipulation_signal >= 0.38):
-        conf = min(90.0, 52.0 + manipulation_signal * 45.0)
+    if (ela_score >= 0.42 and manipulation_signal >= 0.46) or (editing_software and ela_score >= 0.30):
+        conf = min(90.0, 54.0 + manipulation_signal * 42.0)
         reason_extra = f" alongside editing software metadata ({editing_software})" if editing_software else ""
         return (
             "Potentially Manipulated",
             round(conf, 1),
-            f"Localized compression and noise-variance anomalies (ELA={ela_score:.2f}, noise={noise_score:.2f}){reason_extra} suggest potential post-capture editing or splicing.",
+            f"Localized compression and noise-variance anomalies (ELA={ela_score:.2f}, noise={noise_score:.2f}){reason_extra} suggest post-capture editing or splicing.",
         )
 
-    # 5. Authentic classification requires BOTH low AI/manipulation scores AND positive authenticity signals
-    positive_provenance = has_camera_info or c2pa_detected or (has_exif and not editing_software)
-    if ai_prob <= 0.25 and manipulation_signal < 0.36 and fft_score < 0.45 and positive_provenance:
-        provenance_bonus = 8.0 if c2pa_detected else (5.0 if has_camera_info else 2.0)
-        conf = min(93.0, (1.0 - ai_prob) * 84.0 + provenance_bonus - manipulation_signal * 10.0)
-        return (
-            "Likely Authentic",
-            round(max(62.0, conf), 1),
-            "Low AI-generation probability, consistent spatial noise/ELA residuals, and intact camera/provenance metadata align with an authentic capture (not a guarantee).",
-        )
-
-    # 6. Stripped metadata with low AI score -> refuse to falsely certify authenticity
-    if ai_prob <= 0.25 and manipulation_signal < 0.36 and not positive_provenance:
+    # 5. Inter-model strong conflict check
+    model_vals = list(per_model_probs.values())
+    if len(model_vals) >= 2 and (max(model_vals) - min(model_vals)) >= 0.60 and 0.25 < ai_prob < 0.58:
         return (
             "Inconclusive",
-            round(min(58.0, (1.0 - ai_prob) * 55.0), 1),
-            "No AI patterns or tampering hotspots were detected, but camera EXIF and C2PA provenance metadata are absent (common in re-saved/social media images), so authenticity cannot be confirmed.",
+            48.0,
+            f"Detectors disagreed significantly across architectures (ensemble={ai_prob*100:.1f}% AI, range {min(model_vals)*100:.0f}%–{max(model_vals)*100:.0f}%); expert review recommended.",
         )
 
-    # 7. Ambiguous mid-band
+    # 6. Likely Authentic: requires positive neural real-photo classification AND clean ELA/editing checks
+    positive_provenance = has_camera_info or c2pa_detected or (has_exif and not editing_software)
+    strong_human_signal = (
+        ai_prob <= 0.28
+        and (primary_prob is None or primary_prob <= 0.32)
+        and (secondary_prob is None or secondary_prob <= 0.45)
+        and ela_score < 0.40
+        and not editing_software
+    )
+
+    if strong_human_signal:
+        if positive_provenance:
+            prov_bonus = 7.0 if c2pa_detected else (5.0 if has_camera_info else 2.5)
+            conf = min(94.5, (1.0 - ai_prob) * 86.0 + prov_bonus - ela_score * 10.0)
+            return (
+                "Likely Authentic",
+                round(max(70.0, conf), 1),
+                "Multi-model neural classification aligns strongly with real photography, forensic residuals are consistent, and camera/provenance metadata is intact (not a 100% guarantee).",
+            )
+        # Stripped EXIF/C2PA (common in WhatsApp/Instagram/screenshots), but strong neural human-photo signal
+        if ai_prob <= 0.24:
+            conf = min(84.0, (1.0 - ai_prob) * 82.0 - ela_score * 10.0)
+            return (
+                "Likely Authentic",
+                round(max(68.0, conf), 1),
+                "Multi-model neural classification strongly aligns with a real photograph and shows low tampering residuals; note that EXIF/C2PA provenance metadata is absent (typical of messaging/social re-encoding).",
+            )
+
+    # 7. Borderline / Uncertain
     return (
         "Inconclusive",
-        round(max(35.0, min(60.0, 50.0 + abs(0.5 - ai_prob) * 20.0)), 1),
-        f"Signals are mixed or borderline (AI probability={ai_prob*100:.1f}%, ELA={ela_score:.2f}, noise={noise_score:.2f}); human/expert review recommended.",
+        round(max(36.0, min(58.0, 52.0 - abs(0.45 - ai_prob) * 20.0)), 1),
+        f"Signals fall in the uncertain boundary (ensemble AI score={ai_prob*100:.1f}%, ELA={ela_score:.2f}, noise={noise_score:.2f}); manual inspection recommended.",
     )
 
 
@@ -208,8 +316,8 @@ def analyze_image(
     # Step 1: Metadata & C2PA Provenance
     provenance, editing_software = analyze_image_metadata(raw_bytes)
 
-    # Step 2: AI Detection Model (Hugging Face ViT)
-    model_detail = run_hf_image_inference(raw_bytes)
+    # Step 2: Multi-Model AI Detection Ensemble
+    model_detail, per_model_probs = run_hf_image_inference(raw_bytes)
 
     # Step 3: Visual Artifact & Forensic Heatmap Analysis
     heatmap_data, extra = generate_forensic_heatmap(raw_bytes)
@@ -218,6 +326,7 @@ def analyze_image(
     has_camera_info = bool(provenance.camera_make or provenance.camera_model)
     verdict, confidence, explanation = _calibrate_verdict(
         ai_prob=model_detail.ai_probability,
+        per_model_probs=per_model_probs,
         model_available=model_detail.available,
         ela_score=heatmap_data.ela_mean_score,
         noise_score=heatmap_data.noise_inconsistency_score,
@@ -232,27 +341,27 @@ def analyze_image(
 
     indicators: List[DetectionIndicator] = [
         DetectionIndicator(
-            name="Neural AI-Image Classifier",
+            name="Neural AI-Image Ensemble",
             category="model",
             severity=(
                 "high"
-                if (model_detail.ai_probability or 0) >= 0.7
+                if (model_detail.ai_probability or 0) >= 0.58
                 else "medium"
-                if (model_detail.ai_probability or 0) >= 0.4
+                if (model_detail.ai_probability or 0) >= 0.30
                 else "info"
             ),
             score=model_detail.ai_probability,
             summary=(
-                f"AI-generation score: {model_detail.ai_probability*100:.1f}% ({model_detail.raw_label})"
+                f"Ensemble AI-generation score: {model_detail.ai_probability*100:.1f}% ({model_detail.raw_label})"
                 if model_detail.available and model_detail.ai_probability is not None
-                else "Model offline / unavailable"
+                else "Models offline / unavailable"
             ),
             details=model_detail.note,
         ),
         DetectionIndicator(
             name="Error Level Analysis (ELA)",
             category="forensic",
-            severity="high" if heatmap_data.ela_mean_score >= 0.55 else "medium" if heatmap_data.ela_mean_score >= 0.35 else "low",
+            severity="high" if heatmap_data.ela_mean_score >= 0.50 else "medium" if heatmap_data.ela_mean_score >= 0.32 else "low",
             score=heatmap_data.ela_mean_score,
             summary=f"Compression residual spread: {heatmap_data.ela_mean_score*100:.0f}%",
             details="Detects regions recompressed at different rates than surrounding pixels.",
@@ -260,7 +369,7 @@ def analyze_image(
         DetectionIndicator(
             name="Spatial Noise Variance",
             category="forensic",
-            severity="high" if heatmap_data.noise_inconsistency_score >= 0.55 else "medium" if heatmap_data.noise_inconsistency_score >= 0.35 else "low",
+            severity="high" if heatmap_data.noise_inconsistency_score >= 0.65 else "medium" if heatmap_data.noise_inconsistency_score >= 0.40 else "low",
             score=heatmap_data.noise_inconsistency_score,
             summary=f"Noise inconsistency index: {heatmap_data.noise_inconsistency_score*100:.0f}%",
             details="Compares sensor shot-noise uniformity across 8x8 spatial blocks.",
@@ -298,7 +407,7 @@ def analyze_image(
     limitations = [
         "No AI or forensic tool can guarantee 100% image authenticity.",
         "Social media re-encoding (WhatsApp, Instagram, X) strips EXIF/C2PA metadata and alters JPEG ELA residuals.",
-        "Modern diffusion models or heavy post-processing filters can evade single-model detectors.",
+        "Heavily filtered smartphone portraits or cutting-edge generative models can still cause borderline scores.",
     ]
 
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
@@ -319,7 +428,7 @@ def analyze_image(
         forensic_heatmap=heatmap_data,
         limitations=limitations,
         processing_info=ProcessingInfo(
-            pipeline="Validation -> Metadata/C2PA -> HF ViT -> ELA/Noise/FFT Heatmap -> Calibrated Fusion",
+            pipeline="Validation -> Metadata/C2PA -> Multi-Model HF Ensemble -> ELA/Noise/FFT Heatmap -> Calibrated Fusion",
             processing_ms=elapsed_ms,
             auto_deleted_temp_media=True,
             saved_to_history=saved_by_user,

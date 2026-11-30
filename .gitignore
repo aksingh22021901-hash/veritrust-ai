@@ -10,3 +10,13 @@ __pycache__/
 !.env.example
 dist/
 build/
+
+__pycache__/
+*.pyc
+*.db
+dist/
+*.tsbuildinfo
+
+.hf_cache/
+.env
+__pycache__/

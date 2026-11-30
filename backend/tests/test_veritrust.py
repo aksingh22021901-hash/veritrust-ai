@@ -177,3 +177,72 @@ def test_voice_assistant_bilingual_hindi_and_english():
         assert res_hi.status_code == 200
         assert res_hi.json()["language"] == "hi"
         assert res_hi.json()["speech_lang_code"] == "hi-IN"
+
+
+def test_label_parsing_word_boundaries_and_calibration():
+    from app.ai.image_detector import _calibrate_verdict, _parse_ai_probability
+
+    p1, _ = _parse_ai_probability([{"label": "hum", "score": 0.96}, {"label": "ai", "score": 0.04}])
+    assert p1 == 0.04
+
+    p2, _ = _parse_ai_probability([{"label": "artificial", "score": 0.87}, {"label": "human", "score": 0.13}])
+    assert p2 == 0.87
+
+    # Ensure substring 'ai' inside 'portrait' does NOT falsely trigger AI label
+    p3, _ = _parse_ai_probability([{"label": "portrait", "score": 0.90}, {"label": "real", "score": 0.95}])
+    assert p3 == 0.05
+
+    settings = get_settings()
+
+    # WhatsApp-like real image (EXIF stripped, strong neural real score) -> Likely Authentic
+    verdict_wa, conf_wa, _ = _calibrate_verdict(
+        ai_prob=0.04,
+        per_model_probs={settings.HF_IMAGE_DETECTOR_MODEL: 0.03, settings.HF_IMAGE_SECONDARY_MODEL: 0.06},
+        model_available=True,
+        ela_score=0.11,
+        noise_score=0.38,
+        fft_score=0.10,
+        face_mismatch=0.0,
+        has_exif=False,
+        has_camera_info=False,
+        c2pa_detected=False,
+        ai_signature=None,
+        editing_software=None,
+    )
+    assert verdict_wa == "Likely Authentic"
+    assert conf_wa >= 68.0
+
+    # AI image with 66% ensemble score -> Potentially AI Generated
+    verdict_ai, conf_ai, _ = _calibrate_verdict(
+        ai_prob=0.66,
+        per_model_probs={settings.HF_IMAGE_DETECTOR_MODEL: 0.74, settings.HF_IMAGE_SECONDARY_MODEL: 0.52},
+        model_available=True,
+        ela_score=0.11,
+        noise_score=0.69,
+        fft_score=0.15,
+        face_mismatch=0.33,
+        has_exif=True,
+        has_camera_info=False,
+        c2pa_detected=False,
+        ai_signature=None,
+        editing_software=None,
+    )
+    assert verdict_ai == "Potentially AI Generated"
+    assert conf_ai >= 66.0
+
+    # Severe inter-model conflict -> Inconclusive
+    verdict_conflict, _, _ = _calibrate_verdict(
+        ai_prob=0.45,
+        per_model_probs={settings.HF_IMAGE_DETECTOR_MODEL: 0.12, settings.HF_IMAGE_SECONDARY_MODEL: 0.88},
+        model_available=True,
+        ela_score=0.15,
+        noise_score=0.30,
+        fft_score=0.10,
+        face_mismatch=0.0,
+        has_exif=False,
+        has_camera_info=False,
+        c2pa_detected=False,
+        ai_signature=None,
+        editing_software=None,
+    )
+    assert verdict_conflict == "Inconclusive"
