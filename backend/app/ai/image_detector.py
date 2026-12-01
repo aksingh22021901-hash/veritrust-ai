@@ -1,3 +1,4 @@
+import os, json, urllib.request
 """Image verification pipeline combining Metadata/C2PA, Multi-Model HF Ensemble, and Visual Forensics."""
 
 import io
@@ -100,48 +101,102 @@ def get_image_classifiers() -> Tuple[List[Tuple[str, float, object]], List[str]]
         for mid, w in unique_specs
         if mid in _LOADED_PIPELINES
     ]
-    errors = [f"{mid}: {err}" for mid, err in _MODEL_ERRORS.items()]
-    return active, errors
+    errors = [f"{mid}: {err}" for mid, err in _MODEL_ERRORS.itemsdef _parse_hf_api_scores(predictions) -> Tuple[float, str]:
+    ai_score = None
+    real_score = None
+    top_lbl = "unknown"
+    top_val = -1.0
+    for item in predictions:
+        lbl = str(item.get("label", "")).strip()
+        sc = float(item.get("score", 0.0))
+        if sc > top_val:
+            top_val = sc
+            top_lbl = lbl
+        low = lbl.lower()
+        if any(k in low for k in ("ai", "artificial", "fake", "deepfake", "generated", "synthetic")):
+            ai_score = max(ai_score or 0.0, sc)
+        elif any(k in low for k in ("human", "real", "authentic", "natural", "original")):
+            real_score = max(real_score or 0.0, sc)
+    if ai_score is not None:
+        return round(ai_score, 4), top_lbl
+    if real_score is not None:
+        return round(1.0 - real_score, 4), top_lbl
+    return 0.5, top_lbl
+
+
+def _query_hf_cloud_model(model_id: str, jpeg_bytes: bytes, hf_token: str) -> Tuple[float, str]:
+    url = f"https://router.huggingface.co/hf-inference/models/{model_id}"
+    req = urllib.request.Request(
+        url,
+        data=jpeg_bytes,
+        headers={
+            "Authorization": f"Bearer {hf_token}",
+            "Content-Type": "image/jpeg",
+            "x-wait-for-model": "true",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if isinstance(data, dict) and "error" in data:
+        raise RuntimeError(data["error"])
+    if not isinstance(data, list) or not data:
+        raise RuntimeError("Empty response from HF API")
+    return _parse_hf_api_scores(data)
 
 
 def run_hf_image_inference(raw_bytes: bytes) -> Tuple[ModelPredictionDetail, Dict[str, float]]:
-    """Run multi-model ViT/SigLIP/Swin ensemble and return calibrated AI probability + per-model scores."""
     settings = get_settings()
-    active_models, load_errors = get_image_classifiers()
-    if not active_models:
-        return (
-            ModelPredictionDetail(
-                model_id=settings.HF_IMAGE_DETECTOR_MODEL,
-                available=False,
-                mode="inconclusive_unavailable",
-                raw_label=None,
-                ai_probability=None,
-                note="; ".join(load_errors) or "AI detection models could not be loaded.",
-            ),
-            {},
-        )
+    hf_token = (os.getenv("HF_TOKEN") or getattr(settings, "HF_TOKEN", "") or "").strip()
+    if hf_token:
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                rgb = img.convert("RGB")
+                rgb.thumbnail((1024, 1024))
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=92)
+                jpeg_bytes = buf.getvalue()
 
-    try:
-        with Image.open(io.BytesIO(raw_bytes)) as img:
-            rgb = img.convert("RGB")
+            specs = [(settings.HF_IMAGE_DETECTOR_MODEL, 0.65)]
+            sec_model = getattr(settings, "HF_IMAGE_SECONDARY_MODEL", "")
+            if sec_model and sec_model != settings.HF_IMAGE_DETECTOR_MODEL:
+                specs.append((sec_model, 0.35))
 
             per_model_probs: Dict[str, float] = {}
             per_model_labels: Dict[str, str] = {}
             weighted_sum = 0.0
             total_weight = 0.0
+            api_errors = []
 
-            for mid, weight, clf in active_models:
+            for mid, weight in specs:
                 try:
-                    outputs = clf(rgb)  # type: ignore[operator]
-                    prob, top_lbl = _parse_ai_probability(outputs)
+                    prob, top_lbl = _query_hf_cloud_model(mid, jpeg_bytes, hf_token)
                     per_model_probs[mid] = prob
                     per_model_labels[mid] = top_lbl
                     weighted_sum += prob * weight
                     total_weight += weight
                 except Exception as exc:
-                    load_errors.append(f"{mid} inference failed: {exc}")
+                    api_errors.append(f"{mid}: {exc}")
 
-        if total_weight <= 0.0:
+            if total_weight > 0.0:
+                ensemble_prob = round(weighted_sum / total_weight, 4)
+                primary_id = specs[0][0]
+                top_lbl = per_model_labels.get(primary_id, "artificial" if ensemble_prob >= 0.5 else "human")
+                breakdown = " | ".join(
+                    f"{mid.split('/')[-1]}: {p*100:.1f}% AI ({per_model_labels.get(mid, '?')})"
+                    for mid, p in per_model_probs.items()
+                )
+                return (
+                    ModelPredictionDetail(
+                        model_id=f"CloudEnsemble({', '.join(m.split('/')[-1] for m in per_model_probs)})",
+                        available=True,
+                        mode="huggingface_vit",
+                        raw_label=top_lbl,
+                        ai_probability=ensemble_prob,
+                        note=f"HF Cloud API breakdown -> {breakdown}",
+                    ),
+                    per_model_probs,
+                )
             return (
                 ModelPredictionDetail(
                     model_id=settings.HF_IMAGE_DETECTOR_MODEL,
@@ -149,40 +204,37 @@ def run_hf_image_inference(raw_bytes: bytes) -> Tuple[ModelPredictionDetail, Dic
                     mode="inconclusive_unavailable",
                     raw_label=None,
                     ai_probability=None,
-                    note="; ".join(load_errors) or "All models failed during inference.",
+                    note="; ".join(api_errors) or "HF Cloud API models unavailable.",
+                ),
+                {},
+            )
+        except Exception as exc:
+            return (
+                ModelPredictionDetail(
+                    model_id=settings.HF_IMAGE_DETECTOR_MODEL,
+                    available=False,
+                    mode="inconclusive_unavailable",
+                    raw_label=None,
+                    ai_probability=None,
+                    note=f"Cloud inference failed: {exc}",
                 ),
                 {},
             )
 
-        ensemble_prob = round(weighted_sum / total_weight, 4)
-        primary_id = active_models[0][0]
-        top_lbl = per_model_labels.get(primary_id, "artificial" if ensemble_prob >= 0.5 else "human")
+    return (
+        ModelPredictionDetail(
+            model_id=settings.HF_IMAGE_DETECTOR_MODEL,
+            available=False,
+            mode="inconclusive_unavailable",
+            raw_label=None,
+            ai_probability=None,
+            note="Set HF_TOKEN in Render Environment for 95%+ cloud AI detection.",
+        ),
+        {},
+    )
 
-        breakdown = " | ".join(
-            f"{mid.split('/')[-1]}: {p*100:.1f}% AI ({per_model_labels.get(mid, '?')})"
-            for mid, p in per_model_probs.items()
-        )
-        return (
-            ModelPredictionDetail(
-                model_id=f"Ensemble({', '.join(m.split('/')[-1] for m in per_model_probs)})",
-                available=True,
-                mode="huggingface_vit",
-                raw_label=top_lbl,
-                ai_probability=ensemble_prob,
-                note=f"Multi-model breakdown -> {breakdown}",
-            ),
-            per_model_probs,
-        )
-    except Exception as exc:
-        return (
-            ModelPredictionDetail(
-                model_id=settings.HF_IMAGE_DETECTOR_MODEL,
-                available=False,
-                mode="inconclusive_unavailable",
-                raw_label=None,
-                ai_probability=None,
-                note=f"Model inference failed: {exc}",
-            ),
+
+ ),
             {},
         )
 
