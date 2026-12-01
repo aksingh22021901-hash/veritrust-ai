@@ -1,4 +1,4 @@
-import os, json, urllib.request
+﻿import os, json, urllib.request
 """Image verification pipeline combining Metadata/C2PA, Multi-Model HF Ensemble, and Visual Forensics."""
 
 import io
@@ -49,7 +49,9 @@ def _parse_ai_probability(outputs: List[dict]) -> Tuple[float, str]:
     if ai_score is not None:
         return round(ai_score, 4), top_label
     if real_score is not None:
-        return round(max(0.0, 1.0 - real_score), 4), top_ladef get_image_classifiers():
+        return round(max(0.0, 1.0 - real_score), 4), top_lbl
+
+def get_image_classifiers():
     return [], ["Local models disabled; using HF Cloud Inference API."]
 
 
@@ -267,7 +269,7 @@ def _calibrate_verdict(
         return (
             "Inconclusive",
             48.0,
-            f"Detectors disagreed significantly across architectures (ensemble={ai_prob*100:.1f}% AI, range {min(model_vals)*100:.0f}%–{max(model_vals)*100:.0f}%); expert review recommended.",
+            f"Detectors disagreed significantly across architectures (ensemble={ai_prob*100:.1f}% AI, range {min(model_vals)*100:.0f}%â€“{max(model_vals)*100:.0f}%); expert review recommended.",
         )
 
     # 6. Likely Authentic: requires positive neural real-photo classification AND clean ELA/editing checks
