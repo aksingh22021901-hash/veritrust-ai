@@ -188,11 +188,6 @@ def run_hf_image_inference(raw_bytes: bytes) -> Tuple[ModelPredictionDetail, Dic
     )
 
 
- ),
-            {},
-        )
-
-
 def _calibrate_verdict(
     ai_prob: Optional[float],
     per_model_probs: Dict[str, float],
