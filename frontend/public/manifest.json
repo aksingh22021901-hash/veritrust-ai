@@ -1,0 +1,18 @@
+﻿{
+  "name": "VeriTrust AI - Media Forensics",
+  "short_name": "VeriTrust AI",
+  "description": "Human Verification & AI Media Forensics Platform",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#070b14",
+  "theme_color": "#070b14",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
