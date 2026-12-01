@@ -27,7 +27,7 @@ class Settings(BaseSettings):
     CELERY_RESULT_BACKEND: str = ""
 
     # Hugging Face PyTorch Models
-    ENABLE_HF_MODELS: bool = True
+    ENABLE_HF_MODELS: bool = False
     HF_IMAGE_DETECTOR_MODEL: str = "Ateeqq/ai-vs-human-image-detector"
     HF_IMAGE_SECONDARY_MODEL: str = "Organika/sdxl-detector"
     HF_IMAGE_LEGACY_MODEL: str = "umm-maybe/AI-image-detector"
