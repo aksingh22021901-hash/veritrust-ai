@@ -8,7 +8,7 @@
   VoiceQueryResponse,
 } from '../types/verification';
 
-const API_BASE = (import.meta.env.VITE_API_URL || 'https://veritrust-ai-doyw.onrender.com') + '/api/v1';
+const API_BASE = 'https://veritrust-ai-doyw.onrender.com/api/v1';
 
 async function parseJsonOrThrow<T>(res: Response): Promise<T> {
   if (!res.ok) {
